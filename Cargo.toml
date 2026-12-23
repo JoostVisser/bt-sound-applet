@@ -1,0 +1,17 @@
+[package]
+name = "bt-sound-applet"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.93"
+description = "COSMIC panel applet that shows and switches the Bluetooth headphones' sound mode."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["process", "io-util", "time"] }
+
+[dependencies.libcosmic]
+git = "https://github.com/pop-os/libcosmic"
+rev = "95236a944bfd51c63a2fc65fe50a592c47168d40"
+default-features = false
+features = ["applet", "tokio", "wayland"]

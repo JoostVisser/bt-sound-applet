@@ -1,0 +1,196 @@
+#!/bin/bash
+# Toggle Bluetooth headphones between music (A2DP) and call mode (HFP, with mic).
+#
+# Call mode keeps its own recording stream open on the headphones' mic, to
+# /dev/null. WirePlumber goes back to A2DP when nothing records from that mic, so
+# without it the profile can change mid-call when the call app releases the mic.
+#
+# Either link can be down while the other is up (after a console switch, or when
+# connecting went wrong). Its profile is then missing, so it is connected again
+# first, without dropping the headphones.
+# Usage: bt-profile-toggle [music|call|release|status [--json]]
+#   release  close the mic only, for when the headphones are gone
+
+A2DP_SINK_UUID=0000110b-0000-1000-8000-00805f9b34fb
+HANDSFREE_UUID=0000111e-0000-1000-8000-00805f9b34fb
+CALL_UNIT=bt-call-mode
+CALL_CLIENT="Bluetooth call mode"
+
+main() {
+    CARD=$(cards | jq -r '.name' | head -n1)
+    case "${1:-toggle}" in
+        status) status "${2:-}"; exit ;;
+        release) release_mic; exit ;;
+        toggle | music | call) ;;
+        *) echo "Usage: bt-profile-toggle [music|call|release|status [--json]]" >&2; exit 2 ;;
+    esac
+
+    # The shortcut and each panel's applet can ask at the same time.
+    exec 9>"${XDG_RUNTIME_DIR:-/tmp}/bt-profile-toggle.lock"
+    flock -w 20 9 || fail "Another switch is still running"
+    if [[ -z "$CARD" ]]; then
+        release_mic
+        fail "No Bluetooth audio device connected"
+    fi
+
+    case "${1:-toggle}" in
+        music) in_music || start_music ;;
+        call) in_call && in_headset_profile || start_call ;;
+        toggle) if in_music; then start_call; else start_music; fi ;;
+    esac
+}
+
+status() {
+    if [[ "$1" == --json ]]; then
+        status_json
+    elif [[ -z "$CARD" ]]; then
+        echo "not connected"
+    else
+        echo "$(active_profile) call-mode=$(in_call && echo on || echo off)"
+    fi
+}
+
+# What the panel applet shows. `recording_apps` are the apps using the
+# headphones' mic, without call mode's own stream and level meters.
+status_json() {
+    local battery
+    battery=$(battery) || battery=null
+    jq -n --arg card "$CARD" --arg call_client "$CALL_CLIENT" --argjson battery "${battery:-null}" \
+        --argjson call_mode "$(in_call && echo true || echo false)" \
+        --slurpfile cards <(pactl -f json list cards) \
+        --slurpfile sources <(pactl -f json list sources) \
+        --slurpfile outputs <(pactl -f json list source-outputs) '
+        ($cards[0] | map(select(.name == $card)) | first) as $c
+        | ($sources[0] | map(select(.name | startswith("bluez_input"))) | map(.index)) as $mics
+        | {
+            connected: ($c != null),
+            call_mode: $call_mode,
+            device: ($c.properties["device.description"] // ""),
+            profile: ($c.active_profile // ""),
+            codec: (($c.profiles[$c.active_profile // ""].description // "")
+                | capture("codec (?<codec>[^)]+)").codec // ""),
+            battery: $battery,
+            music_missing: ($c != null and (($c.profiles | has("a2dp-sink")) | not)),
+            recording_apps: ($outputs[0]
+                | map(select(.source as $source | $mics | index($source)))
+                | map(select(.corked | not) | .properties)
+                | map(select(."stream.monitor" != "true" and ."application.name" != $call_client))
+                | map(."application.name" // ."node.name" // "An app") | unique)
+        }'
+}
+
+start_music() {
+    release_mic
+    ensure_profile a2dp-sink "$A2DP_SINK_UUID" "Music (A2DP)"
+    set_profile a2dp-sink "Music (A2DP)"
+    notify-send "Bluetooth sound" "Music (A2DP)" -u normal
+}
+
+start_call() {
+    ensure_profile headset-head-unit "$HANDSFREE_UUID" "Call mode"
+    # Set the profile first: that saves it. WirePlumber before 0.5.18 puts the
+    # saved profile back shortly after about every other automatic switch, so
+    # with A2DP saved the headphones would leave headset mode again. start_music
+    # saves A2DP. What this bug (#1002) no longer needs once fixed: README.md.
+    set_profile headset-head-unit "Call mode"
+    in_call || hold_mic || abort_call "Can't open the headphones' mic"
+    sleep 1
+    in_call && in_headset_profile || abort_call "Call mode didn't hold"
+    notify-send "Bluetooth sound" "Call mode (headset with mic)" -u normal
+}
+
+abort_call() {
+    release_mic
+    pactl set-card-profile "$CARD" a2dp-sink
+    fail "$1"
+}
+
+ensure_profile() {
+    local profile=$1 uuid=$2 label=$3 error
+    has_profile "$profile" && return
+    error=$(connect_link "$uuid" 2>&1) || fail "Can't connect $label: $error"
+    wait_until has_profile "$profile" || fail "$label is not available on the headphones"
+}
+
+set_profile() {
+    local profile=$1 label=$2 error
+    error=$(pactl set-card-profile "$CARD" "$profile" 2>&1) || fail "Can't switch to $label: $error"
+    wait_until is_active "$profile" || fail "Still on $(active_profile), not $label"
+}
+
+connect_link() {
+    busctl call --timeout=15 org.bluez "$(card_property api.bluez5.path)" \
+        org.bluez.Device1 ConnectProfile s "$1"
+}
+
+# The charge in percent; fails for headphones that don't report it.
+battery() {
+    [[ -n "$CARD" ]] || return 1
+    busctl --json=short get-property org.bluez "$(card_property api.bluez5.path)" \
+        org.bluez.Battery1 Percentage 2>/dev/null | jq -e '.data'
+}
+
+hold_mic() {
+    local source
+    source="bluez_input.$(card_property api.bluez5.address)"
+    wait_until has_source "$source" || return 1
+    systemd-run --user --quiet --collect --unit="$CALL_UNIT" \
+        parecord --device="$source" --client-name="$CALL_CLIENT" --raw /dev/null
+}
+
+release_mic() {
+    systemctl --user stop "$CALL_UNIT" 2>/dev/null
+}
+
+in_call() {
+    systemctl --user --quiet is-active "$CALL_UNIT"
+}
+
+in_music() {
+    ! in_call && [[ "$(active_profile)" == a2dp-* ]]
+}
+
+in_headset_profile() {
+    [[ "$(active_profile)" == headset-* ]]
+}
+
+is_active() {
+    [[ "$(active_profile)" == "$1" ]]
+}
+
+has_profile() {
+    cards | jq -e --arg card "$CARD" --arg profile "$1" \
+        'select(.name == $card) | .profiles | has($profile)' >/dev/null
+}
+
+has_source() {
+    pactl list sources short | cut -f2 | grep -Fxq "$1"
+}
+
+active_profile() {
+    cards | jq -r --arg card "$CARD" 'select(.name == $card) | .active_profile'
+}
+
+card_property() {
+    cards | jq -r --arg card "$CARD" --arg key "$1" 'select(.name == $card) | .properties[$key]'
+}
+
+cards() {
+    pactl -f json list cards | jq -c '.[] | select(.name | startswith("bluez_card."))'
+}
+
+wait_until() {
+    for _ in {1..25}; do
+        "$@" && return 0
+        sleep 0.2
+    done
+    return 1
+}
+
+fail() {
+    echo "$1" >&2
+    notify-send "Bluetooth sound" "$1" -u critical
+    exit 1
+}
+
+main "$@"

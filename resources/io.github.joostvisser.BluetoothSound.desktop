@@ -1,0 +1,14 @@
+[Desktop Entry]
+Name=Bluetooth Sound
+Comment=Shows and switches the headphones between music and call mode
+Type=Application
+Exec=bt-sound-applet
+Terminal=false
+Categories=COSMIC;
+Keywords=COSMIC;Bluetooth;Headphones;Headset;A2DP;HFP;
+Icon=audio-headphones-symbolic
+StartupNotify=true
+NoDisplay=true
+X-CosmicApplet=true
+X-CosmicHoverPopup=End
+X-OverflowPriority=10
